@@ -225,6 +225,55 @@ def test_get_points_after_settle_retries_transient_empty_balance(monkeypatch) ->
     assert waits == [1000, 1000]
 
 
+@pytest.mark.parametrize("selector", [
+    "#rh_rwm [data-tag='RewardsHeader.Counter']",
+    "#rh_rwm .points-container",
+])
+def test_get_points_reads_header_when_flyout_has_no_balance(selector) -> None:
+    from bing_rewardd.rewards import get_points
+
+    page = FakePage()
+    page._locators[selector] = [FakeLocator("\n  15602  \n")]
+    sidebar = FakeLocator(children={
+        "body": [FakeLocator("Earn up to 7,500 points a month. Daily set")]
+    })
+
+    assert get_points(page, sidebar) == "15602 points"
+
+
+def test_get_points_prefers_flyout_over_stale_header() -> None:
+    from bing_rewardd.rewards import get_points
+
+    page = FakePage()
+    page._locators["#rh_rwm .points-container"] = [FakeLocator("15602")]
+    sidebar = FakeLocator(children={
+        ".balance_card_points_clickable": [FakeLocator("15,612 My rewards points")]
+    })
+
+    assert get_points(page, sidebar) == "15,612 points"
+
+
+@pytest.mark.parametrize("text", ["Sign in", "10 / 90", "Earn 7,500 points"])
+def test_get_points_rejects_non_balance_header_text(text) -> None:
+    from bing_rewardd.rewards import get_points
+
+    page = FakePage()
+    page._locators["#rh_rwm .points-container"] = [FakeLocator(text)]
+
+    assert get_points(page) is None
+
+
+def test_get_points_skips_hidden_header_and_preserves_zero() -> None:
+    from bing_rewardd.rewards import get_points
+
+    page = FakePage()
+    page._locators["#rh_rwm .points-container"] = [
+        FakeLocator("15602", visible=False), FakeLocator("0"),
+    ]
+
+    assert get_points(page) == "0 points"
+
+
 def test_report_points_change_warns_in_console(monkeypatch, capsys) -> None:
     from bing_rewardd.rewards import _report_points_change
 

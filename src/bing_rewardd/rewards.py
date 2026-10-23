@@ -112,6 +112,13 @@ REWARDS_BALANCE_SELECTORS = (
     "[aria-label*='points balance' i]",
 )
 
+# The Bing header sits outside the Rewards flyout iframe. Some layouts only
+# expose the account balance here, with no "My rewards points" label.
+REWARDS_HEADER_BALANCE_SELECTORS = (
+    "#rh_rwm [data-tag='RewardsHeader.Counter']",
+    "#rh_rwm .points-container",
+)
+
 DASHBOARD_CLAIM_CONTROL_SELECTORS = (
     "button:has-text('Claim points')",
     "[role='button']:has-text('Claim points')",
@@ -925,6 +932,20 @@ def get_points(page: Page, sidebar: Locator | None = None) -> str | None:
         points = _read_points_from_scope(scope)
         if points:
             return points
+    # Keep this fallback narrowly scoped: scanning the main page for generic
+    # points text can mistake an offer or a task reward for the account total.
+    for selector in REWARDS_HEADER_BALANCE_SELECTORS:
+        try:
+            candidates = page.locator(selector)
+            for index in range(candidates.count()):
+                candidate = candidates.nth(index)
+                if not _is_visible(candidate):
+                    continue
+                text = candidate.inner_text(timeout=500).strip()
+                if re.fullmatch(r"\d[\d,]*", text):
+                    return _format_points_number(text)
+        except Exception:
+            continue
     return None
 
 
@@ -1315,7 +1336,7 @@ def guide_tasks(page: Page) -> None:
     daily_set_completed = False
 
     # Display starting points
-    start_points = get_points(page, sidebar)
+    start_points = _get_points_after_settle(page, sidebar)
     print(f"Starting points: {start_points if start_points else 'N/A'}")
 
     # 1. Bing Search Streak: do a search (works for both old and new sidebar)
