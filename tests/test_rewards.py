@@ -417,7 +417,11 @@ def test_guide_tasks_reports_daily_set_without_links(monkeypatch, capsys, comple
     monkeypatch.setattr("bing_rewardd.rewards.get_points", lambda *args: "100 points")
     monkeypatch.setattr("bing_rewardd.rewards.claim_bonus_points", lambda *args: False)
 
-    guide_tasks(FakePage())
+    if completed:
+        guide_tasks(FakePage())
+    else:
+        with pytest.raises(RewardsSidebarError, match="No Rewards tasks"):
+            guide_tasks(FakePage())
     output = capsys.readouterr().out
     assert ("Daily Set: already completed" in output) is completed
     assert ("completion could not be confirmed" in output) is not completed
@@ -431,18 +435,17 @@ def test_list_visible_tasks_uses_section_heading(monkeypatch) -> None:
     ]
 
     class FakeBody:
-        def evaluate(self, expr: str, heading: str, timeout: int = 5000) -> list:
-            found_calls.append(heading)
+        def evaluate(self, expr: str, args: list[str], timeout: int = 5000) -> list:
+            found_calls.append(args[0])
             return fake_result
 
     class FakeFrame:
         def locator(self, sel: str):
             if sel == "body":
                 return FakeBody()
-            return self
-
-        def nth(self, idx: int) -> "FakeFrame":
-            return self
+            if sel.startswith(".react-aria-Disclosure"):
+                return FakeLocator(visible=False)
+            return FakeLocatorList([FakeLocator()])
 
     sidebar = FakeLocator(children={"iframe": [FakeLocator()]})
     page = FakeFramePage({}, FakeFrame())
@@ -487,15 +490,15 @@ def test_list_visible_tasks_falls_back_to_legacy_selectors(monkeypatch) -> None:
     calls: list[str] = []
 
     class FakeBody:
-        def evaluate(self, expr: str, heading: str, timeout: int = 5000) -> list:
-            calls.append(heading)
+        def evaluate(self, expr: str, args: list[str], timeout: int = 5000) -> list:
+            calls.append(args[0])
             return []
 
     class FakeFrame:
         def locator(self, sel: str):
             if sel == "body":
                 return FakeBody()
-            return FakeLocator()
+            return FakeLocator(visible=False)
 
         def nth(self, idx: int) -> FakeLocator:
             return FakeLocator()
@@ -575,7 +578,8 @@ def test_guide_tasks_catches_not_logged_in(monkeypatch, capsys) -> None:
     )
     monkeypatch.setattr("bing_rewardd.rewards.load_credentials", lambda: None)
 
-    guide_tasks(FakePage())
+    with pytest.raises(NotLoggedInError):
+        guide_tasks(FakePage())
     out = capsys.readouterr()
     assert "No credentials found" in out.out
 
@@ -617,6 +621,11 @@ def test_guide_tasks_attempts_auto_login_when_not_signed_in(monkeypatch, capsys)
         lambda *args, **kwargs: [],
     )
 
+    monkeypatch.setattr("bing_rewardd.rewards.sleep", lambda *args: None)
+    monkeypatch.setattr("bing_rewardd.rewards.search_for_term", lambda *args: None)
+    monkeypatch.setattr("bing_rewardd.rewards._daily_set_is_complete", lambda *args: True)
+    monkeypatch.setattr("bing_rewardd.rewards.get_points", lambda *args: "100 points")
+    monkeypatch.setattr("bing_rewardd.rewards.claim_bonus_points", lambda *args: False)
     guide_tasks(FakePage())
     out = capsys.readouterr()
     assert "[✓] Logged in" in out.out
@@ -632,7 +641,8 @@ def test_guide_tasks_reports_no_credentials(monkeypatch, capsys) -> None:
     )
     monkeypatch.setattr("bing_rewardd.rewards.load_credentials", lambda: None)
 
-    guide_tasks(FakePage())
+    with pytest.raises(NotLoggedInError):
+        guide_tasks(FakePage())
     out = capsys.readouterr()
     assert "No credentials found" in out.out
 
@@ -650,12 +660,20 @@ def test_guide_tasks_reports_auto_login_failed(monkeypatch, capsys) -> None:
     )
     monkeypatch.setattr("bing_rewardd.rewards._try_auto_login", lambda p, e, pw: False)
 
-    guide_tasks(FakePage())
-    out = capsys.readouterr()
-    assert "Auto-login failed" in out.out
+    with pytest.raises(NotLoggedInError, match="Auto-login failed"):
+        guide_tasks(FakePage())
 
 
-def test_try_auto_login_returns_true_on_success(monkeypatch) -> None:
+@pytest.fixture
+def bing_login_form(monkeypatch):
+    def open_form(page):
+        page.url = "https://login.live.com/oauth20_authorize.srf"
+        return True
+
+    monkeypatch.setattr("bing_rewardd.rewards._start_bing_sign_in", open_form)
+
+
+def test_try_auto_login_returns_true_on_success(monkeypatch, bing_login_form) -> None:
     from bing_rewardd.rewards import _try_auto_login
 
     page = FakePage("https://www.bing.com/")
@@ -686,8 +704,6 @@ def test_try_auto_login_returns_true_on_success(monkeypatch) -> None:
 
     def fake_wait_for_selector(selector: str, timeout: int = 5000) -> None:
         selector_calls.append(selector)
-        # Simulate password input appearing
-        page.url = "https://www.bing.com/"
 
     page.wait_for_load_state = fake_wait_for_load_state  # type: ignore
     page.wait_for_selector = fake_wait_for_selector  # type: ignore
@@ -702,7 +718,7 @@ def test_try_auto_login_returns_true_on_success(monkeypatch) -> None:
     assert 'input[type="password"]' in selector_calls
 
 
-def test_try_auto_login_returns_false_when_email_missing(monkeypatch) -> None:
+def test_try_auto_login_returns_false_when_email_missing(monkeypatch, bing_login_form) -> None:
     from bing_rewardd.rewards import _try_auto_login
 
     page = FakePage("https://login.live.com/login.srf")
@@ -716,7 +732,7 @@ def test_try_auto_login_returns_false_when_email_missing(monkeypatch) -> None:
     assert result is False
 
 
-def test_try_auto_login_returns_false_when_password_missing(monkeypatch) -> None:
+def test_try_auto_login_returns_false_when_password_missing(monkeypatch, bing_login_form) -> None:
     from bing_rewardd.rewards import _try_auto_login
 
     page = FakePage("https://login.live.com/pass")
@@ -768,9 +784,11 @@ def test_find_cards_by_section_aggregates_and_deduplicates_global_link_indices(
         def locator(self, sel: str):
             if sel == "body":
                 return self
+            if sel.startswith(".react-aria-Disclosure"):
+                return FakeLocator(visible=False)
             return FakeSection()
 
-        def evaluate(self, expr: str, heading: str, timeout: int = 5000) -> list:
+        def evaluate(self, expr: str, args: list[str], timeout: int = 5000) -> list:
             expressions.append(expr)
             return eval_result
 
@@ -849,12 +867,13 @@ def test_refresh_task_matches_headline_when_description_changes(monkeypatch) -> 
 
     sidebar = FakeLocator()
     stale_task = RewardTask(1, "Daily poll | old description", "available", FakeLocator())
-    fresh_task = RewardTask(1, "Daily poll | new description", "available", FakeLocator())
+    fresh_task = RewardTask(2, "Daily poll | new description", "available", FakeLocator())
+    completed_task = RewardTask(1, "Daily poll", "complete", FakeLocator())
 
     monkeypatch.setattr("bing_rewardd.rewards.open_rewards_sidebar", lambda page: sidebar)
     monkeypatch.setattr(
         "bing_rewardd.rewards.list_visible_tasks",
-        lambda *args, **kwargs: [fresh_task],
+        lambda *args, **kwargs: [completed_task, fresh_task],
     )
 
     result = _refresh_task(
@@ -867,7 +886,7 @@ def test_refresh_task_matches_headline_when_description_changes(monkeypatch) -> 
     assert result is fresh_task
 
 
-def test_try_auto_login_returns_false_when_still_on_login_page(monkeypatch) -> None:
+def test_try_auto_login_returns_false_when_still_on_login_page(monkeypatch, bing_login_form) -> None:
     from bing_rewardd.rewards import _try_auto_login
 
     page = FakePage("https://login.live.com/confirm")
@@ -1169,3 +1188,31 @@ def test_daily_set_recovery_is_independent_of_keep_earning(monkeypatch, capsys, 
     assert len(daily_reads) == 2
     assert completed == (["daily-set", "keep-earning"] if recovered else ["keep-earning"])
     assert ("::warning title=Daily Set not detected::" in capsys.readouterr().out) is not recovered
+
+
+def test_auto_login_rejected_session_is_not_retried_indefinitely(monkeypatch):
+    from bing_rewardd import rewards
+
+    opens = []
+    def signed_out(page):
+        opens.append(page)
+        raise rewards.NotLoggedInError("Session rejected")
+
+    monkeypatch.setattr(rewards, "open_rewards_sidebar", signed_out)
+    monkeypatch.setattr(rewards, "load_credentials", lambda: {"email": "a@b.com", "password": "pw"})
+    monkeypatch.setattr(rewards, "_try_auto_login", lambda *args: True)
+    monkeypatch.setattr(rewards, "sleep", lambda *args: None)
+    with pytest.raises(rewards.NotLoggedInError, match="Session rejected"):
+        rewards.guide_tasks(FakePage())
+    assert len(opens) == 2
+
+
+def test_guide_tasks_propagates_sidebar_failure(monkeypatch):
+    from bing_rewardd import rewards
+
+    def missing(page):
+        raise rewards.RewardsSidebarError("Panel unavailable")
+
+    monkeypatch.setattr(rewards, "open_rewards_sidebar", missing)
+    with pytest.raises(rewards.RewardsSidebarError, match="Panel unavailable"):
+        rewards.guide_tasks(FakePage())

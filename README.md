@@ -17,6 +17,7 @@ python -m playwright install chromium
 
 ```powershell
 bing-rewardd tasks      # Detect and complete all visible Rewards tasks
+bing-rewardd login      # Sign in manually and refresh storage_state.json
 ```
 
 Flags: `--storage-state FILE` (default `storage_state.json`), `--save-storage-state FILE`, `--slow-mo N`, `--no-wait` (deprecated, no-op), `--screenshot-dir DIR`, `--headless`, `--extra-args ...`
@@ -31,11 +32,13 @@ Flags: `--storage-state FILE` (default `storage_state.json`), `--save-storage-st
 
 ## GitHub Actions login state
 
-The workflow restores a Playwright storage-state file instead of uploading the full browser profile. After logging in locally, export the state with:
+The workflow restores a Playwright storage-state file instead of uploading the full browser profile. To sign in locally and export a verified state, run:
 
 ```powershell
-bing-rewardd --save-storage-state storage_state.json tasks
+bing-rewardd login
 ```
+
+Finish sign-in in the browser window, including any Microsoft verification prompts, then press Enter in the terminal to verify and save the session.
 
 Encode that file and save the result as the repository secret `BING_STORAGE_STATE_B64`.
 
@@ -54,3 +57,15 @@ If GitHub CLI is not installed, generate the value without printing it to a shar
 Then create a repository Secret named `BING_STORAGE_STATE_B64` under `Settings → Secrets and variables → Actions` and paste the generated value.
 
 The storage state contains login cookies and localStorage, so treat it like a password. Do not commit it or upload it as an artifact. Microsoft may expire the session, in which case export a fresh state and update the Secret. GitHub Actions can be tested manually from `Actions → Daily → Run workflow`.
+
+
+A green job requires task discovery, a confirmed completed Daily Set, or a verified bonus claim.
+Signed-out, unreadable, and unrecognized Rewards panels cause exit code 1; the final screenshot
+is still uploaded, and a failed run does not overwrite the input storage-state file.
+Logs stream immediately in Actions.
+
+If the debug screenshot shows "Explore the benefits of your Microsoft Rewards" and "Sign in",
+the runner is signed out even if restoring the JSON succeeded. Export a fresh authenticated
+state and replace `BING_STORAGE_STATE_B64`. A restored file does not guarantee Microsoft
+will accept that session on a hosted runner. If a fresh session repeatedly fails there,
+use a self-hosted runner in the environment where the account stays signed in.

@@ -24,3 +24,4 @@ browser-profile.zip
 storage_state.json
 opencode.json
 .playwright-mcp/
+.android-debug/

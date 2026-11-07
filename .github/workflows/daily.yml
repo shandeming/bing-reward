@@ -47,7 +47,9 @@ jobs:
           )
 
       - name: Run bing-rewardd tasks
-        run: python -m bing_rewardd.cli --storage-state .auth/storage_state.json --screenshot-dir debug_screenshots tasks
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -u -m bing_rewardd.cli --storage-state .auth/storage_state.json --screenshot-dir debug_screenshots tasks
 
       - name: Upload debug screenshots
         if: always()

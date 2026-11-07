@@ -101,3 +101,241 @@ def test_daily_set_completed_streak_without_task_cards():
             assert _daily_set_is_complete(page, page.locator('#rewid-f'))
         finally:
             browser.close()
+
+
+@pytest.mark.parametrize("iframe", [True, False])
+@pytest.mark.parametrize("text, expected", [
+    ("Explore the benefits of your Microsoft Rewards\nSign in\nGift cards for the win", False),
+    ("Keep your streak going\nSign in", False),
+    ("Sign in", False),
+    ("Daily set\nKeep earning\n1,234 My rewards points", True),
+])
+def test_rewards_auth_panel(iframe, text, expected):
+    from bing_rewardd.rewards import _is_signed_in_to_rewards
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.set_content('<div id="rewid-f" style="position:fixed;right:0;width:360px;height:900px"></div>')
+            if iframe:
+                page.locator('#rewid-f').evaluate("el => el.innerHTML = '<iframe></iframe>'")
+                page.frames[1].locator('body').evaluate('(el, text) => el.innerText = text', text)
+            else:
+                page.locator('#rewid-f').evaluate('(el, text) => el.innerText = text', text)
+            assert _is_signed_in_to_rewards(page) is expected
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_auth_waits_and_rejects_unconfirmed_panel(monkeypatch, unreadable):
+    from bing_rewardd import rewards
+
+    class Content:
+        def inner_text(self, **kwargs):
+            if unreadable:
+                raise RuntimeError("Detached frame")
+            return "Loading Microsoft Rewards..."
+
+    class Page:
+        waits = []
+        def wait_for_timeout(self, delay):
+            self.waits.append(delay)
+
+    sidebar = Content()
+    page = Page()
+    monkeypatch.setattr(rewards, "find_rewards_sidebar", lambda page: sidebar)
+    monkeypatch.setattr(rewards, "_task_locator_scope", lambda *args: sidebar)
+    with pytest.raises(rewards.RewardsSidebarError, match="did not show a signed-in account"):
+        rewards._is_signed_in_to_rewards(page)
+    assert page.waits == [1000, 1000]
+
+
+def test_auth_waits_for_delayed_panel(monkeypatch):
+    from bing_rewardd import rewards
+
+    class Content:
+        texts = iter(["", "Loading...", "Daily set"])
+        def inner_text(self, **kwargs):
+            return next(self.texts)
+
+    class Page:
+        waits = []
+        def wait_for_timeout(self, delay):
+            self.waits.append(delay)
+
+    sidebar = Content()
+    page = Page()
+    monkeypatch.setattr(rewards, "find_rewards_sidebar", lambda page: sidebar)
+    monkeypatch.setattr(rewards, "_task_locator_scope", lambda *args: sidebar)
+    assert rewards._is_signed_in_to_rewards(page)
+    assert page.waits == [1000, 1000]
+
+def test_keep_earning_finds_legacy_offers_outside_half_units():
+    from bing_rewardd.rewards import list_visible_tasks
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content('<div id="rewid-f"><iframe style="height:300px"></iframe></div>')
+            page.frames[1].set_content("""
+                <div id="daily_set_card">
+                    <div role="banner" aria-label="Daily quiz - Offer not Completed">
+                        <a href="/daily">Daily quiz</a>
+                    </div>
+                </div>
+                <div id="DailySet">DAILY SET</div>
+                <div id="exb-activityChecklist">
+                    <div id="exclusive_promo_cont">
+                        <a href="/flowers">
+                            <div class="promo-title">Send a smile</div>
+                            <p class="promo-desc">Search on Bing for fast and fresh flower delivery options</p>
+                        </a>
+                    </div>
+                    <div id="exclusive_promo_cont">
+                        <a href="/pets" aria-label="Treat your pet Activated! Search on Bing to complete this activity 10 Points Search on Bing for toys, food, and gear for your furry friend">
+                            <div class="promo-title">Treat your pet</div>
+                            <div>Activated! Search on Bing to complete this activity</div>
+                        </a>
+                    </div>
+                    <div id="exclusive_promo_cont">
+                        <a href="javascript:void(0);">
+                            <div class="promo-title">Sleep better</div>
+                            <span id="locked_level_required_text">Available tomorrow</span>
+                        </a>
+                    </div>
+                </div>
+                <div class="flyout_control_halfUnit">
+                    <div class="promo_cont" role="banner" aria-label="Offer not Completed">
+                        <a href="/search">Daily Search</a>
+                    </div>
+                </div>
+                <div class="flyout_control_halfUnit">
+                    <div class="promo_cont" role="banner" aria-label="Fossil formation - Offer not Completed">
+                        <a href="/fossils">Fossil formation <span class="shortPoint point">10</span></a>
+                    </div>
+                </div>
+                <div style="margin-top:900px">
+                    <div role="banner" aria-label="答えを知っていますか? - Offer is Completed">
+                        <a href="/done">答えを知っていますか?</a>
+                    </div>
+                    <div role="banner" aria-label="答えを知っていますか? - Offer not Completed">
+                        <a href="/quiz">答えを知っていますか? <span aria-label="5 Points">+5</span></a>
+                    </div>
+                    <div role="banner" aria-label="Hidden offer - Offer not Completed" hidden>
+                        <a href="/hidden">Hidden offer</a>
+                    </div>
+                </div>
+            """)
+            sidebar = page.locator("#rewid-f")
+            daily = list_visible_tasks(page, "Daily set", sidebar)
+            assert [task.title for task in daily] == ["Daily quiz"]
+
+            tasks = list_visible_tasks(page, "Keep earning", sidebar)
+            assert [
+                (task.title, task.status, task.selector.get_attribute("href")) for task in tasks
+            ] == [
+                ("Send a smile | Search on Bing for fast and fresh flower delivery options", "visible", "/flowers"),
+                ("Treat your pet", "visible", "/pets"),
+                ("Sleep better", "locked", "javascript:void(0);"),
+                ("Fossil formation", "available", "/fossils"),
+                ("答えを知っていますか?", "complete", "/done"),
+                ("答えを知っていますか?", "available", "/quiz"),
+            ]
+            assert tasks[0].search_term == "fast and fresh flower delivery options"
+            assert tasks[1].search_term == "toys, food, and gear for your furry friend"
+            assert tasks[3].search_term is None
+        finally:
+            browser.close()
+
+def test_keep_earning_expands_react_explore_cards():
+    from bing_rewardd.rewards import list_visible_tasks
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content('<div id="rewid-f"><iframe style="height:300px"></iframe></div>')
+            page.frames[1].set_content("""
+                <div class="react-aria-Disclosure">
+                    <h2>Explore on Bing</h2>
+                    <button aria-label="Explore on Bing" aria-expanded="false"
+                            onclick="this.setAttribute('aria-expanded', 'true'); this.nextElementSibling.hidden = false">
+                        Expand
+                    </button>
+                    <div hidden>
+                        <span role="link" tabindex="0">
+                            <p>Translate anything</p>
+                            <p>Search using Bing to translate any word you want</p>
+                        </span>
+                        <button onclick="this.nextElementSibling.hidden = false; this.hidden = true"><span>Show more</span></button>
+                        <span role="link" aria-disabled="true" hidden><p>Sleep better</p></span>
+                    </div>
+                </div>
+                <section>
+                    <h2>Keep earning</h2>
+                    <a href="/fossils"><p>Fossil formation</p></a>
+                </section>
+                <button onclick="this.hidden = true"><span>Show more</span></button>
+            """)
+            sidebar = page.locator("#rewid-f")
+            tasks = list_visible_tasks(page, "Keep earning", sidebar)
+            assert [(task.title, task.status) for task in tasks] == [
+                ("Translate anything | Search using Bing to translate any word you want", "visible"),
+                ("Sleep better", "locked"),
+                ("Fossil formation", "visible"),
+            ]
+            assert tasks[0].selector.get_attribute("role") == "link"
+            assert tasks[0].search_term == "translate any word you want"
+            assert tasks[2].search_term is None
+            assert tasks[1].selector.get_attribute("aria-disabled") == "true"
+            assert tasks[2].selector.get_attribute("href") == "/fossils"
+            assert page.frames[1].get_by_role("button", name="Show more").is_visible()
+        finally:
+            browser.close()
+
+@pytest.mark.parametrize("popup", [False, True])
+def test_explore_task_activates_before_searching(monkeypatch, popup):
+    from urllib.parse import parse_qs, urlsplit
+
+    from bing_rewardd import rewards
+
+    monkeypatch.setattr(rewards, "sleep", lambda seconds: None)
+    activation = "window.open('/activated')" if popup else "fetch('/activated')"
+    host = "www.bing.com" if popup else "cn.bing.com"
+    requests = []
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        requests.append((url.hostname, url.path, parse_qs(url.query)))
+        html = {
+            "/start": f'<button onclick="{activation}">Activate</button>',
+            "/activated": "<p>Activated! Search on Bing to complete this activity</p>",
+        }.get(url.path, "<p>Search results</p>")
+        route.fulfill(content_type="text/html", body=html)
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            context = browser.new_context()
+            context.route("https://*.bing.com/**", serve)
+            page = context.new_page()
+            background = context.new_page()
+            page.goto(f"https://{host}/start?cc=ca")
+            tasks = [rewards.RewardTask(
+                1, "Send a smile", "available", page.get_by_role("button", name="Activate"),
+                search_term="fresh flower delivery",
+            )]
+
+            rewards.complete_section_tasks(page, tasks, "keep-earning")
+
+            assert requests == [
+                (host, "/start", {"cc": ["ca"]}),
+                (host, "/activated", {}),
+                (host, "/search", {"cc": ["ca"], "q": ["fresh flower delivery"]}),
+            ]
+            assert context.pages == [page, background]
+        finally:
+            browser.close()

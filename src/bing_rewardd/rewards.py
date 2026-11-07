@@ -7,11 +7,13 @@ import sys
 from dataclasses import dataclass
 from time import sleep
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from bing_rewardd.browser import BING_URL
+from bing_rewardd.browser import BING_SIGN_IN_URL, BING_URL
 from bing_rewardd.config import load_credentials
 
 
@@ -21,6 +23,7 @@ class RewardTask:
     title: str
     status: str
     selector: Locator
+    search_term: str | None = None
 
 
 class RewardsSidebarError(RuntimeError):
@@ -32,6 +35,7 @@ class NotLoggedInError(RuntimeError):
 
 
 _SIGNUP_MARKERS = (
+    "explore the benefits of your microsoft rewards",
     "sign in to earn",
     "sign in to redeem",
     "earn points just for using bing",
@@ -40,6 +44,8 @@ _SIGNUP_MARKERS = (
 )
 
 _SIGNED_IN_MARKERS = (
+    "daily poll",
+    "my rewards points",
     "daily set",
     "keep earning",
     "streak",
@@ -235,8 +241,9 @@ def open_rewards_sidebar(page: Page) -> Locator:
         )
     if not _is_signed_in_to_rewards(page):
         raise NotLoggedInError(
-            "Not signed in to Microsoft Rewards. Open Bing in the browser, sign in, "
-            "then re-run bing-rewardd tasks."
+            "Not signed in to Microsoft Rewards. Run 'bing-rewardd login' locally to refresh "
+            "storage_state.json. For GitHub Actions, update BING_STORAGE_STATE_B64; "
+            "the restored session may have expired or been rejected by Microsoft."
         )
     return sidebar
 
@@ -281,33 +288,28 @@ def _is_signed_in_to_rewards(page: Page) -> bool:
     if sidebar is None:
         return False
 
-    # Wait for iframe to finish loading content
-    try:
-        frame_locator = page.frame_locator(REWARDS_FLYOUT_FRAME_SELECTOR)
-        frame = frame_locator.frame(timeout=5000)
-        if frame is not None:
-            frame.wait_for_load_state("domcontentloaded", timeout=10000)
-    except (PlaywrightTimeoutError, AttributeError):
-        pass
-
     task_scope = _task_locator_scope(page, sidebar)
-    # Poll up to 3 times with brief waits — iframe content may load asynchronously
-    for _ in range(3):
+    # Inline panels have no descendant body. Only iframe scopes need one.
+    content = task_scope if task_scope is sidebar else task_scope.locator("body")
+    for attempt in range(3):
         try:
-            text = task_scope.locator("body").inner_text(timeout=5000).lower()
+            text = content.inner_text(timeout=2000).lower()
         except Exception:
-            return True  # can't read content; assume signed in
-        if text:
-            # Positive signal: if the sidebar shows task-related headings, user is signed in
-            if any(marker in text for marker in _SIGNED_IN_MARKERS):
-                return True
-            # Negative signal: if sign-up CTA text is present, user is NOT signed in
-            if any(marker in text for marker in _SIGNUP_MARKERS):
-                return False
+            text = ""
+        text = re.sub(r"[^\S\n]+", " ", text)
+        # Sign-in CTAs take precedence over promotional mentions of streaks.
+        if (any(marker in text for marker in _SIGNUP_MARKERS)
+                or re.search(r"(?m)^\s*sign\s*in\s*$", text)):
+            return False
+        if any(marker in text for marker in _SIGNED_IN_MARKERS):
             return True
-        sleep(1.5)
-    # After all retries, assume signed in (better than false-negative)
-    return True
+        if attempt < 2:
+            page.wait_for_timeout(1000)
+    raise RewardsSidebarError(
+        "Rewards panel did not show a signed-in account after waiting for content. "
+        "Check the debug screenshot and refresh the saved login state."
+    )
+
 
 
 def _daily_set_progress(page: Page, sidebar: Locator) -> tuple[int, int] | None:
@@ -418,22 +420,54 @@ def list_visible_tasks(
     return _find_tasks_by_selectors(page, task_scope, LEGACY_TASK_SELECTORS, limit)
 
 
+def _expand_task_groups(frame: Any, section_heading: str) -> None:
+    names = (section_heading,)
+    if section_heading.casefold() == KEEP_EARNING_SECTION_HEADING.casefold():
+        names += ("Explore on Bing",)
+
+    for name in names:
+        # The React flyout can collapse whole sections and initially render
+        # only the first few cards within an expanded section.
+        disclosure = f'.react-aria-Disclosure:has(button[aria-label="{name}" i][aria-expanded])'
+        for selector in (
+            f'{disclosure} button[aria-label="{name}" i][aria-expanded="false"]',
+            f'{disclosure} button:has-text("Show more")',
+        ):
+            control = frame.locator(selector).first
+            if _is_visible(control):
+                try:
+                    control.click(timeout=2000)
+                except PlaywrightTimeoutError:
+                    continue
+
+
 def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]:
+    if section_heading.casefold() in (
+        DAILY_SET_SECTION_HEADING.casefold(), KEEP_EARNING_SECTION_HEADING.casefold()
+    ):
+        _expand_task_groups(frame, section_heading)
+    card_selector = 'a[href], [role="link"]:not(a)'
     result = frame.locator("body").evaluate(
-        """(el, heading) => {
+        """(el, [heading, cardSelector]) => {
             const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
             const normalizedHeading = normalize(heading).toLocaleLowerCase();
-            const allCards = Array.from(el.querySelectorAll('a[href]'));
+            const allCards = Array.from(el.querySelectorAll(cardSelector));
+            const targetGroups = new Set([normalizedHeading]);
+            if (normalizedHeading === 'keep earning') targetGroups.add('explore on bing');
+            const offerBanner = '[role="banner"][aria-label$=" - Offer not Completed" i], ' +
+                '[role="banner"][aria-label$=" - Offer is Completed" i]';
+            const offerStatus = / - Offer (not|is) Completed$/i;
             const containers = [];
+            const exploreContainers = new Set();
             const visible = (node) => {
                 const rect = node.getBoundingClientRect();
                 return rect.width > 0 && rect.height > 0 &&
                     getComputedStyle(node).visibility !== 'hidden';
             };
-            const addContainer = (candidate) => {
-                if (candidate && candidate.querySelector('a[href]') && !containers.includes(candidate)) {
-                    containers.push(candidate);
-                }
+            const addContainer = (candidate, group = normalizedHeading) => {
+                if (!candidate?.querySelector(cardSelector)) return;
+                if (!containers.includes(candidate)) containers.push(candidate);
+                if (group === 'explore on bing') exploreContainers.add(candidate);
             };
 
             // The legacy/current Bing flyout does not use <section>. Its two task
@@ -448,7 +482,10 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
                 for (const halfUnitContainer of halfUnitContainers) {
                     addContainer(halfUnitContainer);
                 }
-                addContainer(el.querySelector('#exb-activityChecklist'));
+                for (const offer of el.querySelectorAll(offerBanner)) {
+                    addContainer(offer);
+                }
+                addContainer(el.querySelector('#exb-activityChecklist'), 'explore on bing');
             }
 
             // Newer React variants use sections. Find an exact heading first so
@@ -456,23 +493,23 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
             const headingCandidates = el.querySelectorAll(
                 'h1,h2,h3,h4,h5,h6,[role="heading"],p,span,div'
             );
-            const groupNames = new Set(['daily set', 'keep earning', 'daily search', 'daily streaks']);
-            const containsOtherGroup = (node) => Array.from(headingCandidates).some((heading) => {
+            const groupNames = new Set([
+                'daily set', 'keep earning', 'explore on bing', 'daily search', 'daily streaks', 'your activity'
+            ]);
+            const containsOtherGroup = (node, group) => Array.from(headingCandidates).some((heading) => {
                 const text = normalize(heading.innerText).toLocaleLowerCase();
-                return node.contains(heading) && groupNames.has(text) && text !== normalizedHeading;
+                return node.contains(heading) && groupNames.has(text) && text !== group;
             });
             for (const headingEl of headingCandidates) {
-                if (!visible(headingEl) ||
-                    normalize(headingEl.innerText).toLocaleLowerCase() !== normalizedHeading) {
-                    continue;
-                }
+                const group = normalize(headingEl.innerText).toLocaleLowerCase();
+                if (!targetGroups.has(group) || !visible(headingEl)) continue;
                 const knownTaskContainer = headingEl.closest(
-                    '#daily_set_card, #exb-activityChecklist, .flyout_control_halfUnit'
+                    '#daily_set_card, #DailySet, #exb-activityChecklist, .flyout_control_halfUnit'
                 );
                 if (knownTaskContainer) {
                     // A completed group may intentionally contain no task links.
                     // Stop here instead of walking into the entire Rewards flyout.
-                    addContainer(knownTaskContainer);
+                    addContainer(knownTaskContainer, group);
                     continue;
                 }
                 for (
@@ -481,9 +518,9 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
                     ancestor = ancestor.parentElement
                 ) {
                     // Never climb into a shared flyout containing another group.
-                    if (containsOtherGroup(ancestor)) break;
-                    if (ancestor.querySelector('a[href]')) {
-                        addContainer(ancestor);
+                    if (containsOtherGroup(ancestor, group)) break;
+                    if (ancestor.querySelector(cardSelector)) {
+                        addContainer(ancestor, group);
                         break;
                     }
                 }
@@ -492,8 +529,12 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
             const cards = [];
             const seenCards = new Set();
             for (const container of containers) {
-                for (const card of container.querySelectorAll('a[href]')) {
+                for (const card of container.querySelectorAll(cardSelector)) {
                     if (seenCards.has(card) || !visible(card)) continue;
+                    if (normalizedHeading === 'keep earning' && (
+                        card.closest('#daily_set_card') ||
+                        card.closest('[role="banner"][aria-label="Offer not Completed" i]')
+                    )) continue;
                     seenCards.add(card);
                     cards.push(card);
                 }
@@ -501,12 +542,14 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
             cards.sort((left, right) => allCards.indexOf(left) - allCards.indexOf(right));
 
             return cards.map((a) => {
+                const bannerLabel = a.closest(offerBanner)?.getAttribute('aria-label') || '';
+                const offerTitle = bannerLabel.replace(offerStatus, '');
                 const titleEl = a.querySelector('.promo-title, [data-testid*="title" i]');
                 const titleImage = Array.from(a.querySelectorAll('img[alt]'))
                     .find((img) => normalize(img.alt));
                 const firstParagraph = a.querySelector('p');
                 const title = normalize(
-                    titleEl?.innerText || titleImage?.alt || a.getAttribute('aria-label') ||
+                    titleEl?.innerText || offerTitle || titleImage?.alt || a.getAttribute('aria-label') ||
                     firstParagraph?.innerText || a.innerText
                 );
 
@@ -522,7 +565,11 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
                     pointsEl?.getAttribute('aria-label') || pointsEl?.innerText
                 );
                 const text = normalize(a.innerText);
-                const completed = /\\bcompleted\\b/i.test(text) || Boolean(a.querySelector(
+                const locked = a.getAttribute('aria-disabled') === 'true' ||
+                    /^javascript:void\\s*\\(/i.test((a.getAttribute('href') || '').trim()) ||
+                    Boolean(a.querySelector('#locked_level_required_text'));
+                const completed = bannerLabel ? / - Offer is Completed$/i.test(bannerLabel) :
+                    /\\bcompleted\\b/i.test(text) || Boolean(a.querySelector(
                     '.complete, .completed, .checkMark, ' +
                     '[aria-label*="points added" i], [data-status="complete" i], ' +
                     '[data-status="completed" i]'
@@ -534,19 +581,23 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
                     desc,
                     points,
                     completed,
+                    locked,
+                    searchPrompts: Array.from(exploreContainers).some((container) => container.contains(a))
+                        ? [desc, ...a.innerText.split('\\n'), a.getAttribute('aria-label') || '']
+                        : [],
                 };
             }).filter((card) =>
                 card.idx >= 0 && card.title.length > 2 &&
                 card.title.toLocaleLowerCase() !== 'show more'
             );
         }""",
-        section_heading,
+        [section_heading, card_selector],
         timeout=5000,
     )
 
-    # Evaluation returns each card's index among all body links. That index remains
+    # Evaluation returns each card's index among all body link controls. That index remains
     # correct when non-task links are filtered out and works for both DOM variants.
-    card_locator = frame.locator("a[href]")
+    card_locator = frame.locator(card_selector)
 
     tasks: list[RewardTask] = []
     seen_card_indices: set[int] = set()
@@ -556,13 +607,19 @@ def _find_cards_by_section(frame: Any, section_heading: str) -> list[RewardTask]
             continue
         seen_card_indices.add(card_idx)
         title = f"{card['title']} | {card['desc']}" if card.get("desc") else card["title"]
-        status = "complete" if card.get("completed") else ("available" if card.get("points") else "visible")
+        if card.get("locked"):
+            status = "locked"
+        elif card.get("completed"):
+            status = "complete"
+        else:
+            status = "available" if card.get("points") else "visible"
         tasks.append(
             RewardTask(
                 index=len(tasks) + 1,
                 title=title,
                 status=status,
                 selector=card_locator.nth(card_idx),
+                search_term=_explore_search_term(*card.get("searchPrompts", ())),
             )
         )
 
@@ -605,12 +662,26 @@ def _find_tasks_by_selectors(
             if not title or not _is_task_like(title):
                 continue
 
+            status = _infer_status(title)
+            search_term = None
+            if selector.startswith("#exb-activityChecklist "):
+                description = _clean_text(item.locator(".promo-desc").first)
+                search_term = _explore_search_term(description, *title.split(" | "))
+                href = _get_attribute(item, "href")
+                if href is None:
+                    href = _get_attribute(item.locator("a[href]").first, "href") or ""
+                if href.strip().lower().startswith("javascript:void") or _is_visible(
+                    item.locator("#locked_level_required_text").first
+                ):
+                    status = "locked"
+
             tasks.append(
                 RewardTask(
                     index=len(tasks) + 1,
                     title=title,
-                    status=_infer_status(title),
+                    status=status,
                     selector=item,
+                    search_term=search_term,
                 )
             )
 
@@ -626,24 +697,32 @@ def _get_rewards_frame(page: Page, sidebar: Locator) -> Any:
     return None
 
 
-def _try_auto_login(page: Page, email: str, password: str) -> bool:
-    """Attempt to sign in to Microsoft via the login.live.com page.
-
-    Directly navigates to login.live.com/login.srf, fills email/password,
-    and verifies redirect back to Bing. Returns True if login succeeded, False otherwise.
-    """
+def _start_bing_sign_in(page: Page) -> bool:
     try:
-        page.goto(
-            "https://login.live.com/login.srf?wa=wsignin1.0&wreply=https://cn.bing.com/",
-            wait_until="domcontentloaded",
-            timeout=15000,
-        )
+        page.goto(BING_SIGN_IN_URL, wait_until="domcontentloaded", timeout=15000)
+        # Bing supplies the signed parameters needed for the OAuth redirect.
+        page.locator("a[href^='/fd/auth/signin']").first.click(timeout=10000)
+        page.wait_for_url("https://login.live.com/**", wait_until="domcontentloaded", timeout=15000)
+        return True
     except PlaywrightTimeoutError:
+        print("  [login] Bing did not open the Microsoft sign-in form.")
         return False
 
-    print(f"  [login] At {page.url}, filling credentials...")
 
-    # Find email input
+def _try_auto_login(page: Page, email: str, password: str) -> bool:
+    """Follow Bing's sign-in link and attempt Microsoft account login."""
+    if not _start_bing_sign_in(page):
+        return False
+
+    print("  [login] Microsoft sign-in opened.")
+
+    # The OAuth form can hydrate after DOMContentLoaded.
+    try:
+        page.wait_for_selector("input[type='email'], input[name='loginfmt']", timeout=10000)
+    except PlaywrightTimeoutError:
+        pass
+    if urlsplit(page.url).hostname != "login.live.com":
+        return False
     email_input = _find_email_input(page)
     if not email_input or not _is_visible(email_input):
         for frame in page.frames:
@@ -654,7 +733,7 @@ def _try_auto_login(page: Page, email: str, password: str) -> bool:
             email_input = None
 
     if not email_input:
-        print(f"  [login] No email input found at {page.url}")
+        print("  [login] No email input found on the Microsoft sign-in page.")
         return False
 
     email_input.fill(email, timeout=5000)
@@ -712,6 +791,10 @@ def _try_auto_login(page: Page, email: str, password: str) -> bool:
             pass
         return False
 
+    if urlsplit(page.url).hostname != "login.live.com":
+        print("  [login] Microsoft sign-in was interrupted before the password step.")
+        return False
+
     # Find password input
     pw_input = _find_password_input(page)
     if not pw_input or not _is_visible(pw_input):
@@ -723,7 +806,7 @@ def _try_auto_login(page: Page, email: str, password: str) -> bool:
             pw_input = None
 
     if not pw_input:
-        print(f"  [login] No password input found at {page.url}")
+        print("  [login] No password input found on the Microsoft sign-in page.")
         return False
 
     pw_input.fill(password, timeout=5000)
@@ -778,13 +861,12 @@ def _try_auto_login(page: Page, email: str, password: str) -> bool:
         except PlaywrightTimeoutError:
             pass
 
-    # Verify: should be back on Bing (not on login.live.com)
-    url = page.url.lower()
-    if "login.live.com" in url:
-        print(f"  [login] Still on login.live.com: {url}")
+    redirect = urlsplit(page.url.lower())
+    if redirect.hostname not in {"cn.bing.com", "www.bing.com"} or "mspperror" in parse_qs(redirect.query):
+        print("  [login] Microsoft sign-in did not return to Bing successfully.")
         return False
 
-    print(f"  [login] Success, redirected to {url}")
+    print("  [login] Returned to Bing. Checking Rewards sign-in.")
     return True
 
 
@@ -1311,26 +1393,29 @@ def _report_points_change(start_points: str | None, end_points: str | None) -> i
 def guide_tasks(page: Page) -> None:
     try:
         sidebar = open_rewards_sidebar(page)
-    except NotLoggedInError:
+    except NotLoggedInError as exc:
         print("[!] Not signed in. Attempting auto-login...")
         creds = load_credentials()
         if not creds:
             print(
                 "[!] No credentials found. Create .credentials.json with "
-                "email/password, or sign in manually, then re-run."
+                "email/password, or run 'bing-rewardd login' to refresh storage_state.json. "
+                "Update BING_STORAGE_STATE_B64 if using GitHub Actions."
             )
-            return
+            raise
         if _try_auto_login(page, creds["email"], creds["password"]):
             print("[✓] Logged in. Waiting for page to settle...")
             sleep(5)
             print("[✓] Retrying tasks...")
-            guide_tasks(page)
-            return
-        print("[!] Auto-login failed. Please sign in manually, then re-run.")
-        return
+            # Verify once; rejected sessions must not recurse indefinitely.
+            sidebar = open_rewards_sidebar(page)
+        else:
+            raise NotLoggedInError(
+                "Auto-login failed. Run 'bing-rewardd login' to sign in manually and refresh the saved login state."
+            ) from exc
     except RewardsSidebarError as exc:
         print(f"[!] {exc}")
-        return
+        raise
 
     found_any = False
     daily_set_completed = False
@@ -1426,12 +1511,13 @@ def guide_tasks(page: Page) -> None:
     # top of the flyout. Refresh the sidebar so the claim uses live locators.
     print("Checking for bonus points to claim...")
     final_sidebar: Locator | None = None
+    bonus_claimed = False
     try:
         final_sidebar = open_rewards_sidebar(page)
     except (NotLoggedInError, RewardsSidebarError) as exc:
         print(f"  [bonus] Could not reopen Rewards sidebar: {exc}")
     else:
-        claim_bonus_points(page, final_sidebar)
+        bonus_claimed = claim_bonus_points(page, final_sidebar)
 
     # Display ending points
     # Never reuse the sidebar captured before the last task. Task clicks and
@@ -1440,6 +1526,27 @@ def guide_tasks(page: Page) -> None:
     end_points = _get_points_after_settle(page, final_sidebar)
     print(f"Ending points: {end_points if end_points else 'N/A'}")
     _report_points_change(start_points, end_points)
+    if not found_any and not daily_set_completed and not bonus_claimed:
+        raise RewardsSidebarError(
+            "No Rewards tasks or completed Daily Set could be confirmed. "
+            "Inspect the debug screenshot; this run cannot be reported as successful."
+        )
+
+
+def _explore_search_term(*prompts: str) -> str | None:
+    for prompt in prompts:
+        parts = re.split(r"\bsearch(?: on| using| with)? bing (?:for|to)\s+", prompt, flags=re.I)
+        for part in parts[1:]:
+            # Accessible labels can combine the activation tooltip, points and instruction.
+            query = re.split(
+                r"\s+(?:\d+\s+points\b|available tomorrow\b|unlocks tomorrow\b|activated!)",
+                part,
+                maxsplit=1,
+                flags=re.I,
+            )[0].strip(" .\u200b")
+            if query and query.casefold() != "complete this activity":
+                return query
+    return None
 
 
 def _task_title_key(title: str) -> str:
@@ -1473,10 +1580,10 @@ def _refresh_task(
         selector_list=selector_list,
     )
     expected_key = _task_title_key(expected.title)
-    return next(
-        (task for task in current_tasks if _task_title_key(task.title) == expected_key),
-        None,
-    )
+    matches = [task for task in current_tasks if _task_title_key(task.title) == expected_key]
+    if not matches:
+        return None
+    return next((task for task in matches if task.status not in ("complete", "locked")), matches[0])
 
 
 def complete_section_tasks(
@@ -1489,8 +1596,8 @@ def complete_section_tasks(
 ) -> None:
     refresh_before_click = False
     for task in tasks:
-        if task.status == "complete":
-            print(f"  [{section_label}] Skipping completed '{task.title}'")
+        if task.status in ("complete", "locked"):
+            print(f"  [{section_label}] Skipping {task.status} task '{task.title}'")
             continue
 
         active_task = task
@@ -1508,7 +1615,11 @@ def complete_section_tasks(
                 )
                 continue
             active_task = refreshed_task
+            if active_task.status in ("complete", "locked"):
+                continue
 
+        existing_pages = _context_pages(page)
+        bing_url = page.url
         print(f"  [{section_label}] Clicking '{task.title}'...")
         try:
             active_task.selector.click(timeout=5000)
@@ -1524,8 +1635,13 @@ def complete_section_tasks(
             if refreshed_task is None:
                 print(f"  [{section_label}] Could not click '{task.title}', skipping")
                 continue
+            if refreshed_task.status in ("complete", "locked"):
+                continue
             try:
+                existing_pages = _context_pages(page)
+                bing_url = page.url
                 refreshed_task.selector.click(timeout=5000)
+                active_task = refreshed_task
             except PlaywrightTimeoutError:
                 print(f"  [{section_label}] Could not click '{task.title}', skipping")
                 continue
@@ -1535,8 +1651,7 @@ def complete_section_tasks(
 
         try:
             page.wait_for_timeout(2000)
-            context = page.context
-            new_pages = [p for p in context.pages if p != page and not p.is_closed()]
+            new_pages = _new_context_pages(page, existing_pages)
             if new_pages:
                 new_page = new_pages[0]
                 print(f"  [{section_label}] New page: {new_page.url}")
@@ -1544,10 +1659,17 @@ def complete_section_tasks(
                     new_page.wait_for_load_state("domcontentloaded", timeout=3000)
                 except PlaywrightTimeoutError:
                     pass
-                sleep(random.uniform(2.0, 4.0))
-                new_page.close()
-                page.bring_to_front()
+                try:
+                    if active_task.search_term:
+                        _search_explore_task(new_page, bing_url, active_task.search_term, section_label)
+                    sleep(random.uniform(2.0, 4.0))
+                finally:
+                    new_page.close()
+                    page.bring_to_front()
                 sleep(random.uniform(1.0, 2.0))
+            elif active_task.search_term:
+                _search_explore_task(page, bing_url, active_task.search_term, section_label)
+                sleep(random.uniform(2.0, 4.0))
             else:
                 try:
                     page.locator("button:has-text('Close'), a:has-text('Close')").first.click(
@@ -1560,13 +1682,31 @@ def complete_section_tasks(
             pass
 
 
-def search_for_term(page: Page, term: str) -> None:
+def _search_explore_task(page: Page, bing_url: str, term: str, section_label: str) -> None:
+    print(f"  [{section_label}] Searching Bing for '{term}'...")
+    source = urlsplit(bing_url)
+    host = source.hostname if source.hostname in {"cn.bing.com", "www.bing.com"} else "www.bing.com"
+    source_params = parse_qs(source.query)
+    params = {key: source_params[key][0] for key in ("cc", "mkt") if key in source_params}
+    params["q"] = term
+    try:
+        # Use the Bing host that displayed the signed-in Rewards flyout.
+        page.goto(f"https://{host}/search?{urlencode(params)}", wait_until="domcontentloaded", timeout=15000)
+        if parse_qs(urlsplit(page.url).query).get("q") == [term]:
+            return
+    except PlaywrightError:
+        pass
+    print(f"  [{section_label}] Could not open the Explore on Bing search results for '{term}'")
+
+
+def search_for_term(page: Page, term: str) -> bool:
     for selector in SEARCH_INPUT_SELECTOR:
         locator = page.locator(selector).first
         if _is_visible(locator):
             locator.fill(term, timeout=5000)
             locator.press("Enter")
-            return
+            return True
+    return False
 
 
 def _is_visible(locator: Locator) -> bool:

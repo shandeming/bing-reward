@@ -8,6 +8,7 @@ from typing import Iterator
 from playwright.sync_api import Browser, BrowserContext, Error, Page, Playwright, sync_playwright
 
 BING_URL = "https://cn.bing.com/"
+BING_SIGN_IN_URL = f"{BING_URL}rewards/signin"
 
 
 @dataclass(frozen=True)

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from bing_rewardd.browser import (
+    BING_SIGN_IN_URL,
     BING_URL,
     BrowserConfig,
     default_storage_state_path,
     launch_browser,
     open_url,
 )
-from bing_rewardd.rewards import guide_tasks
+from bing_rewardd.rewards import NotLoggedInError, RewardsSidebarError, guide_tasks, open_rewards_sidebar
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,33 +63,52 @@ def build_parser() -> argparse.ArgumentParser:
         "tasks",
         help="Detect and complete visible Rewards tasks, then claim available bonus points.",
     )
+    subparsers.add_parser(
+        "login",
+        help="Sign in manually and save verified Rewards login state.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    manual_login = args.command == "login"
+    if manual_login and args.headless:
+        parser.error("login requires a visible browser")
     config = BrowserConfig(
         headless=args.headless,
         slow_mo_ms=args.slow_mo,
         extra_args=args.extra_args or [],
-        storage_state=args.storage_state,
+        storage_state=None if manual_login else args.storage_state,
     )
 
     with launch_browser(config) as context:
-        page = open_url(context, BING_URL)
+        page = open_url(context, BING_SIGN_IN_URL if manual_login else BING_URL)
 
+        completed = False
         try:
             if args.command == "tasks":
                 guide_tasks(page)
             else:
-                raise AssertionError(f"Unhandled command: {args.command}")
+                try:
+                    input("Complete Microsoft sign-in in the browser, then press Enter here to verify and save. ")
+                except (EOFError, KeyboardInterrupt):
+                    raise NotLoggedInError("Sign-in canceled. Run 'bing-rewardd login' from an interactive terminal.") from None
+                open_rewards_sidebar(page)
+            completed = True
+        except (NotLoggedInError, RewardsSidebarError) as exc:
+            print(f"[!] {exc}", file=sys.stderr)
+            return 1
         finally:
             if args.screenshot_dir:
                 _save_final_screenshot(page, args.screenshot_dir)
             save_path = args.save_storage_state or args.storage_state
-            if save_path:
+            if save_path and completed:
                 save_path.parent.mkdir(parents=True, exist_ok=True)
                 context.storage_state(path=str(save_path))
+                if manual_login:
+                    print(f"Saved verified Rewards login state to {save_path}")
 
     return 0
 
