@@ -41,10 +41,29 @@ jobs:
             throw "BING_STORAGE_STATE_B64 is not configured"
           }
           New-Item -ItemType Directory -Force ".auth" | Out-Null
-          [IO.File]::WriteAllBytes(
-            ".auth/storage_state.json",
-            [Convert]::FromBase64String($env:BING_STORAGE_STATE_B64)
-          )
+          $stateBytes = [Convert]::FromBase64String($env:BING_STORAGE_STATE_B64)
+          if ($stateBytes.Length -ge 2 -and $stateBytes[0] -eq 0x1f -and $stateBytes[1] -eq 0x8b) {
+            $inputStream = [IO.MemoryStream]::new($stateBytes)
+            $gzipStream = [IO.Compression.GZipStream]::new($inputStream, [IO.Compression.CompressionMode]::Decompress)
+            $outputStream = [IO.MemoryStream]::new()
+            try {
+              $gzipStream.CopyTo($outputStream)
+              $stateBytes = $outputStream.ToArray()
+            } finally {
+              $gzipStream.Dispose()
+              $inputStream.Dispose()
+              $outputStream.Dispose()
+            }
+          }
+          try {
+            $state = [Text.Encoding]::UTF8.GetString($stateBytes) | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $state -or $null -eq $state.cookies -or $null -eq $state.origins) {
+              throw "Missing Playwright storage state fields"
+            }
+          } catch {
+            throw "BING_STORAGE_STATE_B64 must contain Base64-encoded Playwright JSON, optionally gzip-compressed"
+          }
+          [IO.File]::WriteAllBytes(".auth/storage_state.json", $stateBytes)
 
       - name: Run bing-rewardd tasks
         env:
