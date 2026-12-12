@@ -1193,6 +1193,16 @@ def _wait_for_new_page(
 
 def _find_dashboard_claim_control(page: Page) -> Locator | None:
     """Find the final Claim points button on the Rewards dashboard modal."""
+    # The inline confirmation is inside the flyout, next to a Pending balance.
+    # The dialog title also reads "Claim points" and must not be clicked.
+    if page.locator(REWARDS_FLYOUT_FRAME_SELECTOR).count():
+        frame = page.frame_locator(REWARDS_FLYOUT_FRAME_SELECTOR)
+        pending = frame.locator("div").filter(
+            has_text=re.compile(r"^\s*[\d,]+\s*Pending\s*Claim points\s*$", re.I)
+        )
+        confirm = pending.get_by_text("Claim points", exact=True).first
+        if _is_visible(confirm):
+            return confirm
     for selector in DASHBOARD_CLAIM_CONTROL_SELECTORS:
         controls = page.locator(selector)
         try:
@@ -1697,7 +1707,11 @@ def complete_section_tasks(
                     page.bring_to_front()
                 sleep(random.uniform(1.0, 2.0))
             elif active_task.search_term:
-                _search_explore_task(page, bing_url, active_task.search_term, section_label)
+                # An inline activation leaves the signed-in Bing search form available.
+                if search_for_term(page, active_task.search_term):
+                    print(f"  [{section_label}] Submitted Bing search for '{active_task.search_term}'")
+                else:
+                    _search_explore_task(page, bing_url, active_task.search_term, section_label)
                 sleep(random.uniform(2.0, 4.0))
             else:
                 try:

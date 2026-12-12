@@ -12,6 +12,26 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_inline_explore_submits_homepage_search(monkeypatch):
+    import bing_rewardd.rewards as rewards
+
+    monkeypatch.setattr(rewards, "sleep", lambda seconds: None)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content(
+                '<form onsubmit="event.preventDefault(); document.title=this.q.value">'
+                '<input id="sb_form_q" name="q"></form><button>Activate</button>'
+            )
+            task = rewards.RewardTask(1, "Time", "available", page.locator("button"),
+                                      search_term="current time in London")
+            rewards.complete_section_tasks(page, [task], "keep-earning")
+            assert page.title() == task.search_term
+        finally:
+            browser.close()
+
+
 def test_compact_claim_requires_matching_unclaimed_balance():
     from bing_rewardd.rewards import _extract_bonus_points, _find_bonus_claim_target
 
@@ -32,6 +52,27 @@ def test_compact_claim_requires_matching_unclaimed_balance():
             assert _extract_bonus_points(text) == "15 points"
             frame.locator("#card").evaluate("el => el.remove()")
             assert _find_bonus_claim_target(page, sidebar) is None
+        finally:
+            browser.close()
+
+
+def test_claim_confirmation_inside_flyout_ignores_dialog_title():
+    from bing_rewardd.rewards import _claim_dashboard_bonus, _find_dashboard_claim_control
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content('<div id="rewid-f"><iframe></iframe></div>')
+            frame = page.frames[1]
+            frame.set_content(
+                '<h2>Claim points</h2>'
+                '<div><span>15</span><span>Pending</span>'
+                '<div onclick="this.remove()"><span>Claim points</span></div></div>'
+            )
+            assert _claim_dashboard_bonus(page, page, page.locator("#rewid-f"), "100 points")
+            assert frame.locator("h2").is_visible()
+            assert _find_dashboard_claim_control(page) is None
         finally:
             browser.close()
 
