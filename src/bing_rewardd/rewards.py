@@ -218,15 +218,24 @@ def wait_for_possible_login(page: Page) -> None:
 
 
 def open_rewards_sidebar(page: Page) -> Locator:
-    page.goto(BING_URL, wait_until="domcontentloaded")
-    try:
-        page.wait_for_load_state("networkidle", timeout=10000)
-    except PlaywrightTimeoutError:
-        pass
-    wait_for_possible_login(page)
-
-    if find_rewards_sidebar(page) is None:
-        click_rewards_icon(page, raise_on_missing=True)
+    # Bing sometimes serves a search-only homepage without the account header.
+    for attempt in range(3):
+        page.goto(BING_URL, wait_until="domcontentloaded")
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except PlaywrightTimeoutError:
+            pass
+        wait_for_possible_login(page)
+        if find_rewards_sidebar(page) is not None:
+            break
+        try:
+            click_rewards_icon(page, raise_on_missing=True)
+            break
+        except RewardsSidebarError:
+            if attempt == 2:
+                raise
+            print("Rewards icon missing; reloading the Bing homepage...")
+            page.wait_for_timeout(1500)
 
     try:
         page.wait_for_timeout(5000)
@@ -1054,6 +1063,17 @@ def _find_bonus_claim_target(
 ) -> tuple[Locator, str] | None:
     """Find the Claim control belonging to the visible bonus-points card."""
     scope = _task_locator_scope(page, sidebar)
+    # The compact card renders Claim as nested div/span elements with no role.
+    compact = scope.get_by_text(re.compile(r"^\s*Claim\s*$", re.I))
+    for index in range(compact.count()):
+        candidate = compact.nth(index)
+        if not _is_visible(candidate):
+            continue
+        card = candidate.locator("xpath=ancestor::*").filter(
+            has_text=re.compile(r"^\s*[\d,]+\s+unclaimed\s+points?\s*Claim\s*$", re.I)
+        )
+        if card.count():
+            return candidate, card.first.inner_text(timeout=2000)
     controls = scope.locator(BONUS_CLAIM_CONTROL_SELECTOR)
 
     # A DOM evaluation keeps the selector independent of generated React
@@ -1114,7 +1134,7 @@ def _extract_bonus_points(text: str) -> str | None:
     normalized = re.sub(r"\s+", " ", text).strip()
     patterns = (
         r"\b(?:claim|earn)\s+(?:your\s+)?(?P<points>\d[\d,]*)\s+bonus\s+points?\b",
-        r"\b(?P<points>\d[\d,]*)\s+bonus\s+points?\b",
+        r"\b(?P<points>\d[\d,]*)\s+(?:bonus|unclaimed)\s+points?\b",
     )
     for pattern in patterns:
         match = re.search(pattern, normalized, re.IGNORECASE)
@@ -1533,6 +1553,15 @@ def guide_tasks(page: Page) -> None:
         )
 
 
+# These prompts describe a category and require a concrete example.
+_EXPLORE_QUERIES = {
+    "the meaning of a word you don't understand": "define serendipity",
+    "see what time it is in a different time zone": "current time in London",
+    "the latest price of a specific stock": "MSFT stock price",
+    "find top-rated mattresses at great prices": "best queen mattress deals",
+}
+
+
 def _explore_search_term(*prompts: str) -> str | None:
     for prompt in prompts:
         parts = re.split(r"\bsearch(?: on| using| with)? bing (?:for|to)\s+", prompt, flags=re.I)
@@ -1545,7 +1574,7 @@ def _explore_search_term(*prompts: str) -> str | None:
                 flags=re.I,
             )[0].strip(" .\u200b")
             if query and query.casefold() != "complete this activity":
-                return query
+                return _EXPLORE_QUERIES.get(query.casefold(), query)
     return None
 
 

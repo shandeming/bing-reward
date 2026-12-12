@@ -12,6 +12,30 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_compact_claim_requires_matching_unclaimed_balance():
+    from bing_rewardd.rewards import _extract_bonus_points, _find_bonus_claim_target
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.set_content('<div id="rewid-f"><iframe></iframe></div>')
+            frame = page.frames[1]
+            frame.set_content(
+                '<div>Other promotion<span>Claim</span></div>'
+                '<div id="card"><span>15 unclaimed points</span>'
+                '<div><div><span id="claim">Claim</span></div></div></div>'
+            )
+            sidebar = page.locator("#rewid-f")
+            control, text = _find_bonus_claim_target(page, sidebar)
+            assert control.get_attribute("id") == "claim"
+            assert _extract_bonus_points(text) == "15 points"
+            frame.locator("#card").evaluate("el => el.remove()")
+            assert _find_bonus_claim_target(page, sidebar) is None
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize(
     "markup, expected",
     [

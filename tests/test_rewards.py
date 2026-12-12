@@ -527,6 +527,24 @@ def test_list_visible_tasks_falls_back_to_legacy_selectors(monkeypatch) -> None:
     assert "Daily poll" in tasks[0].title
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_open_rewards_sidebar_retries_missing_header(monkeypatch, recovers):
+    import bing_rewardd.rewards as rewards
+
+    page = FakePage()
+    sidebar = FakeLocator()
+    monkeypatch.setattr(rewards, "find_rewards_sidebar",
+                        lambda p: sidebar if recovers and len(p.urls) == 2 else None)
+    monkeypatch.setattr(rewards, "_is_signed_in_to_rewards", lambda p: True)
+    if recovers:
+        assert rewards.open_rewards_sidebar(page) is sidebar
+        assert page.urls == [rewards.BING_URL] * 2
+    else:
+        with pytest.raises(RewardsSidebarError, match="Rewards icon"):
+            rewards.open_rewards_sidebar(page)
+        assert page.urls == [rewards.BING_URL] * 3
+
+
 def test_open_rewards_sidebar_raises_not_logged_in_for_signup_cta(monkeypatch) -> None:
     from bing_rewardd.rewards import NotLoggedInError, open_rewards_sidebar
 
@@ -943,6 +961,9 @@ def test_find_bonus_claim_target_uses_bonus_card_context() -> None:
             }
 
     class FakeScope:
+        def get_by_text(self, pattern):
+            return FakeLocatorList([])
+
         def locator(self, selector: str):
             if selector == "iframe":
                 return FakeLocatorList([])
@@ -1015,6 +1036,19 @@ def test_claim_bonus_points_reports_unverified_click(monkeypatch, capsys) -> Non
 
     assert claim_bonus_points(FakePage(), sidebar) is False
     assert "could not be verified" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prompt, expected", [
+    ("Search on Bing for the meaning of a word you don't understand.\u200b", "define serendipity"),
+    ("Search on Bing to see what time it is in a different time zone.", "current time in London"),
+    ("Search on Bing for the latest price of a specific stock.", "MSFT stock price"),
+    ("Search on Bing to find top-rated mattresses at great prices", "best queen mattress deals"),
+    ("Search on Bing for Seattle weather", "Seattle weather"),
+])
+def test_explore_search_uses_concrete_examples(prompt, expected):
+    from bing_rewardd.rewards import _explore_search_term
+
+    assert _explore_search_term(prompt) == expected
 
 
 def test_guide_tasks_uses_initial_flyout_before_search(monkeypatch) -> None:
