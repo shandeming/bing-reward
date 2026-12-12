@@ -1423,25 +1423,17 @@ def guide_tasks(page: Page) -> None:
     start_points = _get_points_after_settle(page, sidebar)
     print(f"Starting points: {start_points if start_points else 'N/A'}")
 
-    # 1. Bing Search Streak: do a search (works for both old and new sidebar)
-    print("Completing Bing Search streak...")
-    search_for_term(page, "weather")
-    sleep(random.uniform(3.0, 5.0))
-    try:
-        page.locator("#est_en").first.click(timeout=2000)
-    except PlaywrightTimeoutError:
-        pass
-    sleep(random.uniform(2.0, 4.0))
-
-    # 2. Try new React section-based approach first
+    # Use the authenticated flyout before a search can navigate away from it.
     for heading, label in [
         (DAILY_SET_SECTION_HEADING, "Daily Set"),
         (KEEP_EARNING_SECTION_HEADING, "Keep Earning"),
     ]:
-        try:
-            sidebar = open_rewards_sidebar(page)
-        except RewardsSidebarError:
-            continue
+        if heading != DAILY_SET_SECTION_HEADING:
+            try:
+                sidebar = open_rewards_sidebar(page)
+            except RewardsSidebarError as exc:
+                print(f"[!] Could not open {label}: {exc}")
+                continue
         tasks = list_visible_tasks(page, section_heading=heading, sidebar=sidebar)
         if (not tasks and heading == DAILY_SET_SECTION_HEADING
                 and not _daily_set_is_complete(page, sidebar)):
@@ -1478,7 +1470,7 @@ def guide_tasks(page: Page) -> None:
                 section_heading=heading,
             )
 
-    # 3. If nothing found via new approach, try legacy CSS selectors
+    # If nothing was found via sections, try legacy CSS selectors.
     if not found_any:
         for task_type in LEGACY_TASK_TYPES:
             selector_list = globals().get(task_type)
@@ -1506,7 +1498,16 @@ def guide_tasks(page: Page) -> None:
     if not found_any and not daily_set_completed:
         print("No Rewards tasks found in the sidebar.")
 
-    # 4. The completed task groups can unlock a separate bonus card at the
+    # Stay on the current Bing edition. Switching editions can hide Rewards.
+    print("Completing Bing Search streak...")
+    if page.url != BING_URL:
+        page.goto(BING_URL, wait_until="domcontentloaded")
+    if search_for_term(page, "weather"):
+        sleep(random.uniform(3.0, 5.0))
+    else:
+        print("[!] Bing search input was not available.")
+
+    # The completed task groups can unlock a separate bonus card at the
     # top of the flyout. Refresh the sidebar so the claim uses live locators.
     print("Checking for bonus points to claim...")
     final_sidebar: Locator | None = None

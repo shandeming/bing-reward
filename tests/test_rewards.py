@@ -1017,6 +1017,33 @@ def test_claim_bonus_points_reports_unverified_click(monkeypatch, capsys) -> Non
     assert "could not be verified" in capsys.readouterr().out
 
 
+def test_guide_tasks_uses_initial_flyout_before_search(monkeypatch) -> None:
+    import bing_rewardd.rewards as rewards
+
+    page = FakePage(rewards.BING_URL)
+    events = []
+
+    def open_panel(page):
+        events.append("open")
+        return FakeLocator()
+
+    def read_tasks(page, *, section_heading, sidebar):
+        events.append(section_heading)
+        return [rewards.RewardTask(1, "Daily poll", "available", FakeLocator())]
+
+    monkeypatch.setattr(rewards, "open_rewards_sidebar", open_panel)
+    monkeypatch.setattr(rewards, "list_visible_tasks", read_tasks)
+    monkeypatch.setattr(rewards, "complete_section_tasks", lambda *a, **kw: None)
+    monkeypatch.setattr(rewards, "_get_points_after_settle", lambda *a: "100 points")
+    monkeypatch.setattr(rewards, "search_for_term", lambda p, term: events.append(term) or True)
+    monkeypatch.setattr(rewards, "sleep", lambda seconds: None)
+    monkeypatch.setattr(rewards, "claim_bonus_points", lambda *a: False)
+    monkeypatch.setattr(page, "locator", lambda selector: pytest.fail(f"Unexpected {selector}"))
+
+    rewards.guide_tasks(page)
+    assert events == ["open", "Daily set", "open", "Keep earning", "weather", "open"]
+
+
 def test_guide_tasks_checks_bonus_after_task_sections(monkeypatch) -> None:
     from bing_rewardd.rewards import guide_tasks
 
