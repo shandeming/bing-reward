@@ -39,7 +39,6 @@ _SIGNUP_MARKERS = (
     "sign in to earn",
     "sign in to redeem",
     "earn points just for using bing",
-    "redeem them for gift cards",
     "get started with microsoft rewards",
 )
 

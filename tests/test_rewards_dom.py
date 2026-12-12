@@ -107,7 +107,10 @@ def test_daily_set_completed_streak_without_task_cards():
 @pytest.mark.parametrize("text, expected", [
     ("Explore the benefits of your Microsoft Rewards\nSign in\nGift cards for the win", False),
     ("Keep your streak going\nSign in", False),
+    ("Redeem them for gift cards.\nKeep your streak going\nSign in", False),
     ("Sign in", False),
+    ("Welcome to Microsoft Rewards!\nRack up points and redeem them for gift cards.\n"
+     "Bing Search Streak\nDaily set\nKeep earning", True),
     ("Daily set\nKeep earning\n1,234 My rewards points", True),
 ])
 def test_rewards_auth_panel(iframe, text, expected):
